@@ -3,7 +3,7 @@
 // @author       用蚊香买榄菊
 // @description  用于增强 NodeSeek/DeepFlood 论坛体验的用户脚本：提供自动签到、下拉加载、快速评论、内容过滤、等级标记、浏览历史、Callout 渲染、图片预览、快捷键等功能，并带可视化设置面板可自由开关配置。
 // @namespace    http://www.nodeseek.com/
-// @version      1.1.5-cid5
+// @version      1.1.5-cid6
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=nodeseek.com
 // @match        *://www.nodeseek.com/*
 // @match        *://www.deepflood.com/*
@@ -261,13 +261,235 @@
         post: { path: /^\/post-/, threshold: 690, next: ".nsk-pager a.pager-next", list: "ul.comments", pagerTop: "div.nsk-pager.post-top-pager", pagerBot: "div.nsk-pager.post-bottom-pager" }
     };
 
+    /* ==========================================================================
+       [ 🧭 辅助工具 ] - 向上无缝滚动（cid 新增，1.1.5-cid6）
+       在第 N 页（N>1）滚到列表顶部附近并继续上滑时，读取上一页，把内容插在已加载内容前面，
+       并按插入前后「视口内第一项」的位置差补偿 scrollTop，视图不会跳动。
+       ========================================================================== */
+    /* NSX-PREV-BEGIN */
+    function nsxPageKey(href) {
+        const u = new URL(href, location.href);
+        return u.pathname + u.search;
+    }
+
+    // 返回上一页地址；null = 已是第一页；undefined = 无法判断（交给页面里的 pager-prev 链接）
+    function nsxPrevHref(href, isPost) {
+        const u = new URL(href, location.href);
+        let m;
+        if (isPost) {
+            if ((m = /^(\/post-\d+-)(\d+)$/.exec(u.pathname))) return +m[2] > 1 ? u.origin + m[1] + (+m[2] - 1) + u.search : null;
+            if (/^\/post-\d+$/.test(u.pathname)) return null;
+            return undefined;
+        }
+        if ((m = /^(.*\/page-)(\d+)$/.exec(u.pathname))) return +m[2] > 1 ? u.origin + m[1] + (+m[2] - 1) + u.search : null;
+        if (u.pathname === "/" || /^\/categories\/[^/]+\/?$/.test(u.pathname)) return null;
+        return undefined;
+    }
+
+    function nsxPrevFor(href, isPost, doc) {
+        const r = nsxPrevHref(href, isPost);
+        if (r !== undefined) return r;
+        const a = doc?.querySelector?.("a.pager-prev[href]");
+        return a ? new URL(a.getAttribute("href"), location.href).href : null;
+    }
+
+    function nsxPageNo(href) {
+        const u = new URL(href, location.href);
+        const m = /-(\d+)$/.exec(u.pathname) || /page-(\d+)$/.exec(u.pathname) || /[?&]page=(\d+)/.exec(u.search);
+        return m ? +m[1] : "";
+    }
+
+    function nsxReadTempScript(doc) {
+        const raw = doc.getElementById("temp-script")?.textContent;
+        if (!raw) return null;
+        try { return JSON.parse(decodeURIComponent(atob(raw).split("").map(c => "%" + c.charCodeAt(0).toString(16).padStart(2, "0")).join(""))); } catch { return null; }
+    }
+
+    function setupAutoPrev(ctx, profile, opts = {}) {
+        const isPost = !!ctx.isPost;
+        const listEl = () => document.querySelector(profile.list);
+        const enabled = () => ctx.store.get("loading_prev.enabled", false);
+        const threshold = opts.threshold ?? 900;
+        const loaded = new Set([nsxPageKey(location.href)]);
+        const baseHref = location.origin + location.pathname + location.search;
+        let prevHref = nsxPrevFor(location.href, isPost, document);
+        let busy = false, failed = false, upIntent = false, everPrepended = false, status = null, lastY = window.scrollY;
+        const nativeAnchor = opts.nativeAnchor ?? (typeof CSS !== "undefined" && !!CSS.supports && CSS.supports("overflow-anchor", "auto"));
+
+        const tagInitial = () => { const l = listEl(); if (l) Array.from(l.children).forEach(el => { if (!el.dataset.nsxPage) el.dataset.nsxPage = baseHref; }); };
+        tagInitial();
+
+        const render = () => {
+            const l = listEl();
+            const show = enabled() && l && (prevHref || (everPrepended && prevHref === null));
+            if (!show) { status?.remove(); status = null; return; }
+            if (!status) {
+                status = document.createElement("div");
+                status.id = "nsx-prev-status";
+                status.style.cssText = "text-align:center;padding:8px 0;margin:4px 0;font-size:13px;color:#888;cursor:pointer;user-select:none";
+                status.addEventListener("click", () => { if (prevHref) loadPrev(true); });
+            }
+            if (status.nextSibling !== l) l.parentNode.insertBefore(status, l);
+            status.style.cursor = prevHref ? "pointer" : "default";
+            status.textContent = !prevHref ? "已到第一页"
+                : busy ? "正在加载上一页…"
+                : failed ? `第 ${nsxPageNo(prevHref)} 页加载失败，点击重试`
+                : `↑ 继续上滑自动加载第 ${nsxPageNo(prevHref)} 页（点击立即加载）`;
+        };
+
+        const pickAnchor = l => {
+            for (const el of l.children) {
+                const r = el.getBoundingClientRect();
+                if (r.height > 0 && r.bottom > 0) return el;
+            }
+            return null;
+        };
+        const scrollByInstant = dy => window.scrollTo({ top: window.scrollY + dy, left: window.scrollX, behavior: "instant" });
+
+        const isDup = el => {
+            if (isPost) return !!el.id && !!document.querySelector(`.content-item[id="${el.id}"]`);
+            const href = el.querySelector?.(".post-title a[href*='/post-']")?.getAttribute("href");
+            if (!href) return false;
+            return Array.from(listEl().querySelectorAll(".post-title a[href*='/post-']")).some(a => a.getAttribute("href") === href);
+        };
+
+        const mountMenus = (elements, data) => {
+            try {
+                const arr = ctx.uw?.__config__?.postData?.comments;
+                if (!Array.isArray(arr) || !data.length) return;
+                const vue = document.querySelector(".comment-menu")?.__vue__;
+                elements.forEach(el => {
+                    const i = data.findIndex(c => String(c?.floorIndex) === el.id);
+                    if (i < 0) return;
+                    const index = arr.length;
+                    arr.push(data[i]);
+                    if (!vue?.$root?.constructor || !vue?.$options) return;
+                    const mount = document.createElement("div");
+                    mount.className = "comment-menu-mount";
+                    el.appendChild(mount);
+                    try {
+                        const inst = new vue.$root.constructor(vue.$options);
+                        if (typeof inst.setIndex === "function") inst.setIndex(index);
+                        if (typeof inst.$mount === "function") inst.$mount(mount);
+                    } catch { }
+                });
+            } catch { }
+        };
+
+        // 不支持原生滚动锚定的浏览器：被插入元素之后再变高 / 变矮（图片加载、黑名单隐藏）时手动补偿
+        const holdHeights = elements => {
+            if (nativeAnchor || typeof ResizeObserver !== "function") return;
+            const last = new Map();
+            elements.forEach(el => { const r = el.getBoundingClientRect(); last.set(el, { h: r.height, bottom: r.bottom + window.scrollY }); });
+            const ro = new ResizeObserver(entries => {
+                let dy = 0;
+                entries.forEach(e => {
+                    const el = e.target, st = last.get(el);
+                    if (!st) return;
+                    const h = el.getBoundingClientRect().height, d = h - st.h;
+                    if (d && st.bottom <= window.scrollY + 1) dy += d;
+                    st.h = h; st.bottom += d;
+                });
+                if (dy) scrollByInstant(dy);
+            });
+            elements.forEach(el => ro.observe(el));
+            setTimeout(() => ro.disconnect(), 10000);
+        };
+
+        async function loadPrev(manual) {
+            if (busy || !enabled() || !prevHref) return;
+            if (failed && !manual) return;
+            const dst = listEl();
+            if (!dst) return;
+            const url = prevHref, key = nsxPageKey(url);
+            if (loaded.has(key)) { prevHref = null; render(); return; }
+            busy = true; failed = false; render();
+            try {
+                const html = await ctx.net.get(url, {}, "text");
+                if (!html || typeof html !== "string") throw new Error("empty response");
+                const doc = new DOMParser().parseFromString(html, "text/html");
+                const src = doc.querySelector(profile.list);
+                if (!src) throw new Error("list not found");
+                opts.blockByLevel?.(doc);
+                const data = isPost ? (nsxReadTempScript(doc)?.postData?.comments || []) : [];
+                const items = Array.from(src.children).filter(el => !isDup(el));
+                // 第 1 页的楼主帖（#0）在评论列表之外：当前页没有时补到标题下面
+                let op = null;
+                if (isPost) {
+                    const srcOp = doc.querySelector('.nsk-post .content-item[id="0"]');
+                    const post = document.querySelector(".nsk-post");
+                    if (srcOp && post && !document.querySelector('.content-item[id="0"]')) {
+                        op = srcOp;
+                        const title = post.querySelector(".post-title");
+                        title ? title.after(op) : post.prepend(op);
+                    }
+                }
+                const anchor = pickAnchor(dst);
+                const before = anchor ? anchor.getBoundingClientRect().top : 0;
+                const frag = document.createDocumentFragment();
+                items.forEach(el => { el.dataset.nsxPage = url; frag.append(el); });
+                if (op) op.dataset.nsxPage = url;
+                dst.prepend(frag);
+                if (anchor) {
+                    const dy = anchor.getBoundingClientRect().top - before;
+                    if (dy) scrollByInstant(dy);
+                }
+                const added = op ? [op, ...items] : items;
+                holdHeights(added);
+                if (isPost) mountMenus(added, data);
+                loaded.add(key);
+                everPrepended = true;
+                prevHref = nsxPrevFor(url, isPost, doc);
+            } catch (e) { failed = true; ctx.env?.error?.("autoLoadingPrev", e); }
+            busy = false;
+            render();
+            if (!failed) check();
+        }
+
+        // 滚动时把地址栏同步为「视口顶部那一项」所在的页（只在向上拼接过之后才处理）
+        const syncUrl = () => {
+            if (!everPrepended) return;
+            const l = listEl();
+            if (!l) return;
+            let page = null;
+            for (const el of l.children) {
+                const r = el.getBoundingClientRect();
+                if (r.height > 0 && r.bottom > 60) { page = el.dataset.nsxPage || baseHref; break; }
+            }
+            if (!page) return;
+            const cur = location.origin + location.pathname + location.search;
+            if (page !== cur) try { history.replaceState(history.state, "", page); } catch { }
+        };
+
+        const near = () => { const l = listEl(); return !!l && l.getBoundingClientRect().top > -threshold; };
+        function check() { if (upIntent && prevHref && enabled() && near()) loadPrev(false); }
+
+        const onScroll = () => {
+            const y = window.scrollY;
+            upIntent = y < lastY ? true : y > lastY ? false : upIntent;
+            lastY = y;
+            if (enabled()) { render(); check(); }
+            syncUrl();
+        };
+        let ticking = false;
+        addEventListener("scroll", () => { if (ticking) return; ticking = true; setTimeout(() => { ticking = false; onScroll(); }, 120); }, { passive: true });
+        addEventListener("wheel", e => { if (e.deltaY < 0) { upIntent = true; check(); } }, { passive: true });
+        addEventListener("keydown", e => {
+            if (["PageUp", "Home", "ArrowUp"].includes(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || "") && !e.target?.isContentEditable) { upIntent = true; setTimeout(check, 50); }
+        }, { passive: true });
+        render();
+        return { loadPrev, render, check, get state() { return { prevHref, busy, failed, loaded: [...loaded], everPrepended }; }, setIntent: v => { upIntent = v; } };
+    }
+    /* NSX-PREV-END */
+
     const autoLoading = {
         id: "autoLoading",
         order: 220,
-        cfg: { loading_post: { enabled: false }, loading_comment: { enabled: false } },
+        cfg: { loading_post: { enabled: false }, loading_comment: { enabled: false }, loading_prev: { enabled: false } },
         meta: {
             loading_post: { label: "自动加载下一页(帖子)", group: "🧭 辅助工具" },
-            loading_comment: { label: "自动加载下一页(评论)", group: "🧭 辅助工具" }
+            loading_comment: { label: "自动加载下一页(评论)", group: "🧭 辅助工具" },
+            loading_prev: { label: "自动加载上一页（向上无缝滚动，帖子/评论列表通用）", group: "🧭 辅助工具" }
         },
         match: ctx => ctx.isList || ctx.isPost,
         init(ctx) {
@@ -361,6 +583,8 @@
                     const src = doc.querySelector(profile.list), dst = document.querySelector(profile.list);
                     if (src && dst) {
                         const appended = Array.from(src.children);
+                        const pageTag = new URL(nextUrl, location.href); pageTag.hash = "";
+                        appended.forEach(el => { if (el.dataset) el.dataset.nsxPage = pageTag.href; });
                         dst.append(...appended);
                         processCommentMenus(appended);
                     }
@@ -374,6 +598,8 @@
                 } catch (e) { ctx.env.error("autoLoading", e); }
                 busy = false;
             };
+
+            setupAutoPrev(ctx, profile, { blockByLevel });
 
             const deb = debounce(load, 300);
             addEventListener("scroll", throttle(() => { if (scrollY > prevY) deb(); prevY = scrollY; }, 200), { passive: true });
@@ -1123,6 +1349,21 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
             a.href = rec.newUrl;
             a.style.cssText = "color:#8dbdff;margin-left:8px";
             a.textContent = hash ? `查看 #${hash[1]} 楼` : "查看";
+            // cid6：默认在当前标签页打开（不受「新标签页打开帖子」影响）；Ctrl/Shift/中键仍按浏览器习惯新开。
+            const sameTab = ctx?.store?.get ? ctx.store.get("reply_keep_floor.same_tab", true) !== false : true;
+            if (sameTab) {
+                a.dataset.nsxSameTab = "1";
+                a.removeAttribute("target");
+                a.addEventListener("click", ev => {
+                    if (ev.defaultPrevented || ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+                    // 新楼层已经在当前页面（含下拉加载拼接的内容）里：直接滚动定位，不刷新页面
+                    const target = hash ? document.querySelector(`.content-item[id="${hash[1]}"]`) : null;
+                    if (!target) return;
+                    ev.preventDefault();
+                    tip.remove();
+                    target.scrollIntoView({ block: "start", behavior: "instant" });
+                });
+            }
             tip.append("回复已发布，已停留在当前楼层", a);
             document.body.appendChild(tip);
             setTimeout(() => tip.remove(), 6000);
@@ -1132,8 +1373,8 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
     const replyStay = {
         id: "replyStay",
         order: 136,
-        cfg: { reply_keep_floor: { enabled: true } },
-        meta: { reply_keep_floor: { label: "回复后停留在当前楼层（不跳到最后一楼）", group: "🧭 辅助工具" } },
+        cfg: { reply_keep_floor: { enabled: true, same_tab: true } },
+        meta: { reply_keep_floor: { label: "回复后停留在当前楼层（不跳到最后一楼）", group: "🧭 辅助工具", fields: { same_tab: { type: "SWITCH", label: "「查看 #N 楼」按钮在当前标签页打开" } } } },
         match: ctx => ctx.isPost,
         init(ctx) {
             const enabled = ctx.store.get("reply_keep_floor.enabled", true);
@@ -4125,6 +4366,10 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
             init(ctx) {
                 const addTarget = (els) => {
                     els.forEach(a => {
+                        if (a.dataset?.nsxSameTab) {
+                            if (a.getAttribute("target") === "_blank") a.removeAttribute("target");
+                            return;
+                        }
                         if (a.getAttribute("target") !== "_blank") {
                             a.setAttribute("target", "_blank");
                         }

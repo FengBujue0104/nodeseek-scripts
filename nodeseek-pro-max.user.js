@@ -3,7 +3,7 @@
 // @author       用蚊香买榄菊
 // @description  用于增强 NodeSeek/DeepFlood 论坛体验的用户脚本：提供自动签到、下拉加载、快速评论、内容过滤、等级标记、浏览历史、Callout 渲染、图片预览、快捷键等功能，并带可视化设置面板可自由开关配置。
 // @namespace    http://www.nodeseek.com/
-// @version      1.1.5-cid6
+// @version      1.1.5-cid7
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=nodeseek.com
 // @match        *://www.nodeseek.com/*
 // @match        *://www.deepflood.com/*
@@ -136,6 +136,64 @@
         let last = 0;
         return (...a) => { const now = Date.now(); if (now - last >= ms) { last = now; fn(...a); } };
     };
+
+    /* cid7：幂等挂载循环。fn 必须可重复执行（已挂好的节点直接跳过）。
+       触发：节流的 MutationObserver、路由变化（pushState/replaceState/popstate/hashchange/pageshow）、
+       页面重新可见，以及启动/切页后的短时轮询（每秒一次，持续约 20 秒），之后每 8 秒低频兜底一次（页面隐藏时跳过）。 */
+    const nsxRouteListeners = new Set();
+    let nsxRouteHooked = false;
+    function nsxHookRoutes() {
+        if (nsxRouteHooked) return;
+        nsxRouteHooked = true;
+        const fire = () => nsxRouteListeners.forEach(fn => { try { fn(); } catch { } });
+        const wins = [window];
+        try { if (typeof unsafeWindow !== 'undefined' && unsafeWindow && unsafeWindow !== window) wins.push(unsafeWindow); } catch { }
+        for (const w of wins) {
+            try {
+                for (const name of ['pushState', 'replaceState']) {
+                    const orig = w.history[name];
+                    if (typeof orig !== 'function' || orig.__nsxWrapped) continue;
+                    const wrapped = function (...args) { const r = orig.apply(this, args); setTimeout(fire, 0); return r; };
+                    wrapped.__nsxWrapped = true;
+                    w.history[name] = wrapped;
+                }
+            } catch { }
+        }
+        window.addEventListener('popstate', fire);
+        window.addEventListener('hashchange', fire);
+        window.addEventListener('pageshow', fire);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) fire(); });
+    }
+    function nsxEnsureLoop(fn, { burstMs = 20000, idleMs = 8000, throttleMs = 250 } = {}) {
+        let timer = null, lastRun = 0, burstUntil = 0, burstTimer = null;
+        const run = () => {
+            timer = null; lastRun = Date.now();
+            try { fn(); } catch (e) { console.error('[NSX] ensure', e); }
+        };
+        const schedule = () => {
+            if (timer) return;
+            const wait = Math.max(0, throttleMs - (Date.now() - lastRun));
+            timer = setTimeout(run, wait);
+        };
+        const burst = () => {
+            burstUntil = Date.now() + burstMs;
+            if (burstTimer) return;
+            const tick = () => {
+                schedule();
+                burstTimer = Date.now() < burstUntil ? setTimeout(tick, 1000) : null;
+            };
+            tick();
+        };
+        new MutationObserver(muts => {
+            for (const m of muts) if (m.addedNodes.length || m.removedNodes.length) { schedule(); return; }
+        }).observe(document.body, { childList: true, subtree: true });
+        nsxHookRoutes();
+        nsxRouteListeners.add(burst);
+        setInterval(() => { if (!document.hidden) schedule(); }, idleMs);
+        run();
+        burst();
+        return { schedule, burst };
+    }
 
     // ===== 存储 =====
     const cfgFragments = new Map(), metaFragments = new Map();
@@ -4659,6 +4717,86 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
         /* ==========================================================================
            [ 🎨 视觉美化 ] - 社区成就分 (Reputation System)
            ========================================================================== */
+        /* cid7：帖子页与用户主页共用的「好友 / 屏蔽」按钮动作（原 bindInlineAction 原样提出，存储与弹窗不变） */
+        const nsxNormalizeBlacklistMode = (mode, fallback = "fold") => {
+            const val = mode === "hide" ? "official" : mode;
+            return ["fold", "official", "mark"].includes(val) ? val : fallback;
+        };
+        const nsxBindRelationAction = (ctx, btn, { isTrue, key, map, msgOn, msgOff, targetUserId, username }) => {
+            btn.onclick = () => {
+                if (isTrue) {
+                    delete map[username];
+                    localStorage.setItem(key, JSON.stringify(map));
+                    ctx.ui.toast(msgOff);
+                    setTimeout(() => nsxReloadPage(), 800);
+                } else {
+                    if (key === 'nsx_advanced_blacklist' && ctx.ui?.layer) {
+                        const defaultMode = nsxNormalizeBlacklistMode(ctx.store.get("relation.blacklist_mode", "fold"));
+                        const isMb = document.documentElement.classList.contains('nsx-mobile');
+                        const html = `
+                            <div class="layui-form nsx-block-form" style="padding:20px 20px 0;">
+                                <div class="layui-form-item">
+                                    <label class="layui-form-label" style="width:72px;padding-left:0;">备注</label>
+                                    <div class="layui-input-block" style="margin-left:${isMb ? '0' : '92px'};">
+                                        <input type="text" id="nsx-blacklist-remark" class="layui-input" placeholder="可选备注">
+                                    </div>
+                                </div>
+                                <div class="layui-form-item">
+                                    <label class="layui-form-label" style="width:72px;padding-left:0;">模式</label>
+                                    <div class="layui-input-block" style="margin-left:${isMb ? '0' : '92px'};">
+                                        <select id="nsx-blacklist-mode">
+                                            <option value="fold" ${defaultMode === 'fold' ? 'selected' : ''}>优雅折叠</option>
+                                            <option value="official" ${defaultMode === 'official' ? 'selected' : ''}>官方屏蔽</option>
+                                            <option value="mark" ${defaultMode === 'mark' ? 'selected' : ''}>标记模式</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </div>`;
+                        ctx.ui.layer.open({
+                            title: msgOn,
+                            content: html,
+                            area: ['min(460px,94vw)', 'auto'],
+                            skin: 'nsx-mode-layer',
+                            btn: ['确定', '取消'],
+                            success: (l) => {
+                                layui.use(['form'], function () {
+                                    layui.form.render('select');
+                                });
+                                l.find('#nsx-blacklist-remark').focus();
+                            },
+                            yes: async (pIndex, l) => {
+                                const val = l.find('#nsx-blacklist-remark').val().trim();
+                                const selectedMode = nsxNormalizeBlacklistMode(l.find('#nsx-blacklist-mode').val(), defaultMode);
+                                if (selectedMode === 'official') {
+                                    try {
+                                        const r = await ctx.net.post("/api/block-list/add", { block_member_name: username });
+                                        if (!r?.success) {
+                                            ctx.ui.alert("同步失败", r?.message || "官方接口调用失败，仅保存本地备注");
+                                        }
+                                    } catch (e) {
+                                        env.error("Sync Official Block Failed", e);
+                                    }
+                                }
+                                map[username] = { remark: val, time: new Date().toLocaleString(), userId: targetUserId, mode: selectedMode };
+                                localStorage.setItem(key, JSON.stringify(map));
+                                ctx.ui.layer.close(pIndex);
+                                ctx.ui.toast("操作成功");
+                                setTimeout(() => nsxReloadPage(), 800);
+                            }
+                        });
+                        return;
+                    }
+                    ctx.ui.layer.prompt({ title: msgOn }, async (val, pIndex) => {
+                        map[username] = { remark: val, time: new Date().toLocaleString(), userId: targetUserId };
+                        localStorage.setItem(key, JSON.stringify(map));
+                        ctx.ui.layer.close(pIndex);
+                        ctx.ui.toast("操作成功");
+                        setTimeout(() => nsxReloadPage(), 800);
+                    });
+                }
+            };
+        };
+
         const inlineUserInfo = {
             id: "inlineUserInfo",
             deps: ["ui"],
@@ -5109,17 +5247,92 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                 };
                 addStyle("nsx-lv-colors", `.role-tag.user-level{color:#fafafa;font-weight:bold;}.user-lv0{background:#b71c1c;border-color:#b71c1c}.user-lv1{background:#e53935;border-color:#e53935}.user-lv2{background:#f57c00;border-color:#f57c00}.user-lv3{background:#ffca28;border-color:#ffca28;color:#333}.user-lv4{background:#cddc39;border-color:#cddc39;color:#333}.user-lv5{background:#7cb342;border-color:#7cb342}.user-lv6{background:#43a047;border-color:#43a047}.user-lv7{background:#00897b;border-color:#00897b}.user-lv8{background:#039be5;border-color:#039be5}.user-lv9{background:#1e88e5;border-color:#1e88e5}.user-lv10{background:#3949ab;border-color:#3949ab}.user-lv11{background:#5e35b1;border-color:#5e35b1}.user-lv12{background:#8e24aa;border-color:#8e24aa}.user-lv13{background:#d81b60;border-color:#d81b60}.user-lv14{background:#546e7a;border-color:#546e7a}.user-lv15{background:#212121;border-color:#212121;color:#ffca28}`);
 
+                /* cid7：幂等地给帖子详情页（楼主/评论）作者挂上「好友 / 屏蔽」按钮；已存在则跳过，被移除（重渲染、设置重置）会重新挂上。 */
+                const ensureSocial = el => {
+                    if (!el?.isConnected || !el.href) return;
+                    if (el.closest('.post-list-item, .post-list .list-item')) return;
+                    const metaInfo = el.closest('.nsk-content-meta-info');
+                    if (!metaInfo) return;
+                    const isListAuthor = false;
+                    const userId = el.href.match(/\/space\/(\d+)/)?.[1] || null;
+                    const username = el.textContent.trim();
+                    if (!username) return;
+                    const existing = metaInfo.querySelector('.nsx-relation-btn-wrap');
+                    if (existing && existing.dataset.nsxFor === username) { el.dataset.nsxSocialLoaded = "1"; return; }
+                    existing?.remove();
+                    delete el.dataset.nsxSocialLoaded;
+                    // List pages only show reputation; keep social actions on post details.
+                    const ownUserId = ctx.uid ?? ctx.user?.member_id;
+                    if (ownUserId != null && userId != null && String(ownUserId) === String(userId)) {
+                        metaInfo.querySelectorAll('.nsx-relation-btn-wrap').forEach(node => node.remove());
+                        el.dataset.nsxSocialLoaded = "1";
+                        return;
+                    }
+                    if (isListAuthor) return;
+                    el.dataset.nsxSocialLoaded = "1";
+
+                    // --- B. 独立社交按钮逻辑 ---
+                    const showFriend = ctx.store.get("relation.show_friend_btn", true);
+                    const showBlock = ctx.store.get("relation.show_block_btn", true);
+                    if (showFriend || showBlock) {
+                        const blacklist = JSON.parse(localStorage.getItem('nsx_advanced_blacklist') || '{}');
+                        const friends = JSON.parse(localStorage.getItem('nsx_advanced_friends') || '{}');
+                        const isBlocked = !!blacklist[username];
+                        const isFriend = !!friends[username];
+                        const bindInlineAction = (btn, isTrue, key, map, msgOn, msgOff, targetUserId) =>
+                            nsxBindRelationAction(ctx, btn, { isTrue, key, map, msgOn, msgOff, targetUserId, username });
+
+                        const btnWrap = document.createElement('span');
+                        btnWrap.className = 'nsx-relation-btn-wrap';
+                        btnWrap.dataset.nsxFor = username;
+                        btnWrap.style.cssText = 'display:inline-flex;gap:4px;vertical-align:middle;margin-left:8px;';
+
+                        if (showFriend) {
+                            const frBtn = document.createElement('span');
+                            frBtn.className = 'nsx-relation-btn nsx-btn-friend';
+                            frBtn.innerHTML = document.documentElement.classList.contains('nsx-mobile')
+                                ? (isFriend ? '✖' : '➕')
+                                : (isFriend ? '✖ 好友' : '➕ 好友');
+                            bindInlineAction(frBtn, isFriend, 'nsx_advanced_friends', friends, `添加 ${username} 为好友`, `已取消关注 ${username}`, userId);
+                            btnWrap.appendChild(frBtn);
+                        }
+                        if (showBlock) {
+                            const blBtn = document.createElement('span');
+                            blBtn.className = 'nsx-relation-btn nsx-btn-block';
+                            blBtn.innerHTML = document.documentElement.classList.contains('nsx-mobile')
+                                ? (isBlocked ? '⭕' : '🚫')
+                                : (isBlocked ? '⭕ 解除' : '🚫 屏蔽');
+                            bindInlineAction(blBtn, isBlocked, 'nsx_advanced_blacklist', blacklist, `屏蔽 ${username}`, `已解除屏蔽 ${username}`, userId);
+                            btnWrap.appendChild(blBtn);
+                        }
+
+                        const footer = metaInfo.querySelector('.nsx-meta-footer');
+                        const floorWrapper = metaInfo.querySelector('.floor-link-wrapper');
+                        if (footer) footer.append(btnWrap);
+                        else if (floorWrapper) floorWrapper.prepend(btnWrap);
+                        else {
+                            const anchor = metaInfo.querySelector('.floor-link, .post-info, .comment-info');
+                            if (anchor) anchor.before(btnWrap);
+                            else metaInfo.append(btnWrap);
+                        }
+                    }
+                };
+                const infoInflight = new WeakSet();
                 const display = async (el) => {
                     const listItem = el.closest('.post-list-item, .post-list .list-item');
                     const isListAuthor = !!listItem;
                     const isCmt = !isListAuthor && el.closest('.comment-item, .comments > li') !== null;
                     if (isListAuthor ? !showList : (isCmt ? !showCmt : !showOp)) return;
                     if (isListAuthor && !ctx.store.get("inline_user_info.enabled", true)) return;
+                    // cid7：屏蔽/好友按钮不依赖资料接口，先挂上（幂等），资料请求慢或失败都不影响按钮。
+                    if (!isListAuthor) ensureSocial(el);
                     if (el.dataset.nsxInfoLoaded) return;
 
                     const metaInfo = listItem || el.closest('.nsk-content-meta-info');
                     if (!metaInfo || !el.href) return;
                     el.dataset.nsxInfoLoaded = "1";
+                    infoInflight.add(el);
+                    try {
 
                     const match = el.href.match(/\/space\/(\d+)/);
                     const userId = match ? match[1] : null;
@@ -5358,134 +5571,7 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                         }
                     }
 
-                    // List pages only show reputation; keep social actions on post details.
-                    const ownUserId = ctx.uid ?? ctx.user?.member_id;
-                    if (ownUserId != null && userId != null && String(ownUserId) === String(userId)) {
-                        metaInfo.querySelectorAll('.nsx-relation-btn-wrap').forEach(node => node.remove());
-                        el.dataset.nsxSocialLoaded = "1";
-                        return;
-                    }
-                    if (isListAuthor || el.dataset.nsxSocialLoaded) return;
-                    el.dataset.nsxSocialLoaded = "1";
-
-                    // --- B. 独立社交按钮逻辑 ---
-                    const showFriend = ctx.store.get("relation.show_friend_btn", true);
-                    const showBlock = ctx.store.get("relation.show_block_btn", true);
-                    if (showFriend || showBlock) {
-                        const blacklist = JSON.parse(localStorage.getItem('nsx_advanced_blacklist') || '{}');
-                        const friends = JSON.parse(localStorage.getItem('nsx_advanced_friends') || '{}');
-                        const isBlocked = !!blacklist[username];
-                        const isFriend = !!friends[username];
-                        const normalizeInlineBlacklistMode = (mode, fallback = "fold") => {
-                            const val = mode === "hide" ? "official" : mode;
-                            return ["fold", "official", "mark"].includes(val) ? val : fallback;
-                        };
-
-                        const bindInlineAction = (btn, isTrue, key, map, msgOn, msgOff, targetUserId) => {
-                            btn.onclick = () => {
-                                if (isTrue) {
-                                    delete map[username];
-                                    localStorage.setItem(key, JSON.stringify(map));
-                                    ctx.ui.toast(msgOff);
-                                    setTimeout(() => nsxReloadPage(), 800);
-                                } else {
-                                    if (key === 'nsx_advanced_blacklist' && ctx.ui?.layer) {
-                                        const defaultMode = normalizeInlineBlacklistMode(ctx.store.get("relation.blacklist_mode", "fold"));
-                                        const isMb = document.documentElement.classList.contains('nsx-mobile');
-                                        const html = `
-                                            <div class="layui-form nsx-block-form" style="padding:20px 20px 0;">
-                                                <div class="layui-form-item">
-                                                    <label class="layui-form-label" style="width:72px;padding-left:0;">备注</label>
-                                                    <div class="layui-input-block" style="margin-left:${isMb ? '0' : '92px'};">
-                                                        <input type="text" id="nsx-blacklist-remark" class="layui-input" placeholder="可选备注">
-                                                    </div>
-                                                </div>
-                                                <div class="layui-form-item">
-                                                    <label class="layui-form-label" style="width:72px;padding-left:0;">模式</label>
-                                                    <div class="layui-input-block" style="margin-left:${isMb ? '0' : '92px'};">
-                                                        <select id="nsx-blacklist-mode">
-                                                            <option value="fold" ${defaultMode === 'fold' ? 'selected' : ''}>优雅折叠</option>
-                                                            <option value="official" ${defaultMode === 'official' ? 'selected' : ''}>官方屏蔽</option>
-                                                            <option value="mark" ${defaultMode === 'mark' ? 'selected' : ''}>标记模式</option>
-                                                        </select>
-                                                    </div>
-                                                </div>
-                                            </div>`;
-                                        ctx.ui.layer.open({
-                                            title: msgOn,
-                                            content: html,
-                                            area: ['min(460px,94vw)', 'auto'],
-                                            skin: 'nsx-mode-layer',
-                                            btn: ['确定', '取消'],
-                                            success: (l) => {
-                                                layui.use(['form'], function () {
-                                                    layui.form.render('select');
-                                                });
-                                                l.find('#nsx-blacklist-remark').focus();
-                                            },
-                                            yes: async (pIndex, l) => {
-                                                const val = l.find('#nsx-blacklist-remark').val().trim();
-                                                const selectedMode = normalizeInlineBlacklistMode(l.find('#nsx-blacklist-mode').val(), defaultMode);
-                                                if (selectedMode === 'official') {
-                                                    try {
-                                                        const r = await ctx.net.post("/api/block-list/add", { block_member_name: username });
-                                                        if (!r?.success) {
-                                                            ctx.ui.alert("同步失败", r?.message || "官方接口调用失败，仅保存本地备注");
-                                                        }
-                                                    } catch (e) {
-                                                        env.error("Sync Official Block Failed", e);
-                                                    }
-                                                }
-                                                map[username] = { remark: val, time: new Date().toLocaleString(), userId: targetUserId, mode: selectedMode };
-                                                localStorage.setItem(key, JSON.stringify(map));
-                                                ctx.ui.layer.close(pIndex);
-                                                ctx.ui.toast("操作成功");
-                                                setTimeout(() => nsxReloadPage(), 800);
-                                            }
-                                        });
-                                        return;
-                                    }
-                                    ctx.ui.layer.prompt({ title: msgOn }, async (val, pIndex) => {
-                                        map[username] = { remark: val, time: new Date().toLocaleString(), userId: targetUserId };
-                                        localStorage.setItem(key, JSON.stringify(map));
-                                        ctx.ui.layer.close(pIndex);
-                                        ctx.ui.toast("操作成功");
-                                        setTimeout(() => nsxReloadPage(), 800);
-                                    });
-                                }
-                            };
-                        };
-
-                        const btnWrap = document.createElement('span');
-                        btnWrap.className = 'nsx-relation-btn-wrap';
-                        btnWrap.style.cssText = 'display:inline-flex;gap:4px;vertical-align:middle;margin-left:8px;';
-
-                        if (showFriend) {
-                            const frBtn = document.createElement('span');
-                            frBtn.className = 'nsx-relation-btn nsx-btn-friend';
-                            frBtn.innerHTML = document.documentElement.classList.contains('nsx-mobile')
-                                ? (isFriend ? '✖' : '➕')
-                                : (isFriend ? '✖ 好友' : '➕ 好友');
-                            bindInlineAction(frBtn, isFriend, 'nsx_advanced_friends', friends, `添加 ${username} 为好友`, `已取消关注 ${username}`, userId);
-                            btnWrap.appendChild(frBtn);
-                        }
-                        if (showBlock) {
-                            const blBtn = document.createElement('span');
-                            blBtn.className = 'nsx-relation-btn nsx-btn-block';
-                            blBtn.innerHTML = document.documentElement.classList.contains('nsx-mobile')
-                                ? (isBlocked ? '⭕' : '🚫')
-                                : (isBlocked ? '⭕ 解除' : '🚫 屏蔽');
-                            bindInlineAction(blBtn, isBlocked, 'nsx_advanced_blacklist', blacklist, `屏蔽 ${username}`, `已解除屏蔽 ${username}`, userId);
-                            btnWrap.appendChild(blBtn);
-                        }
-
-                        const floorWrapper = metaInfo.querySelector('.floor-link-wrapper');
-                        if (floorWrapper) floorWrapper.prepend(btnWrap);
-                        else {
-                            const anchor = metaInfo.querySelector('.floor-link, .post-info, .comment-info');
-                            if (anchor) anchor.before(btnWrap);
-                        }
-                    }
+                    } finally { infoInflight.delete(el); }
                 };
 
                 const detailAuthors = '.nsk-content-meta-info .author-info > a[href*="/space/"]';
@@ -5577,6 +5663,10 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                 window.addEventListener('pageshow', refreshVisibleExpired);
                 const scheduleAuthor = author => {
                     trackAuthor(author);
+                    if (ctx.isPost && author.matches(detailAuthors)) {
+                        const isCmt = author.closest('.comment-item, .comments > li') !== null;
+                        if (isCmt ? showCmt : showOp) ensureSocial(author);
+                    }
                     if (author.dataset.nsxInfoLoaded) return;
                     if (cachedProfile(author.href.match(/\/space\/(\d+)/)?.[1]) || !profileObserver || nearViewport(author)) {
                         profileObserver?.unobserve(author);
@@ -5676,6 +5766,62 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                 `);
                 scanAuthors(document);
                 authorObserver.observe(document.body, { childList: true, subtree: true });
+
+                /* cid7：兜底巡检。每个作者都应当：①有屏蔽按钮（详情页）；②有等级名片，或正在加载，或已失败待重试。
+                   不满足的（节点被重渲染替换、名片被移除、标记残留等）重新挂载；失败的按 30s/60s/120s 自动重试最多 3 轮。 */
+                const autoRetry = new Map(); // uid -> { n, at }
+                const wantsInfo = el => {
+                    if (!ctx.store.get("inline_user_info.enabled", true)) return false;
+                    const isListAuthor = !!el.closest(listRows);
+                    if (isListAuthor) return showList && ctx.store.get("badge_appearance.show_list", true);
+                    const isCmt = el.closest('.comment-item, .comments > li') !== null;
+                    return (isCmt ? showCmt : showOp) && ctx.store.get("badge_appearance.show_post", true);
+                };
+                const ensureAuthors = () => {
+                    const all = new Set();
+                    if (ctx.isPost) document.querySelectorAll(detailAuthors).forEach(a => all.add(a));
+                    if (showList && ctx.store.get("inline_user_info.enabled", true)) document.querySelectorAll(listRows).forEach(row => {
+                        const a = row.querySelector(listAuthors);
+                        if (a && /\/space\/\d+(?:[/?#]|$)/.test(a.href)) all.add(a);
+                    });
+                    const now = Date.now();
+                    const retriedIds = new Set();
+                    for (const author of all) {
+                        if (!author.isConnected) continue;
+                        const loaded = author.dataset.nsxInfoLoaded;
+                        if (loaded && !infoInflight.has(author) && wantsInfo(author)) {
+                            const id = author.href.match(/\/space\/(\d+)/)?.[1];
+                            if (author.dataset.nsxProfileFailed) {
+                                // 同一用户在本轮只计一次重试
+                                if (id && retriedIds.has(id)) {
+                                    retryControls.get(author)?.remove();
+                                    retryControls.delete(author);
+                                    delete author.dataset.nsxProfileFailed;
+                                    delete author.dataset.nsxInfoLoaded;
+                                } else {
+                                    const st = autoRetry.get(id) || { n: 0, at: now };
+                                    if (!autoRetry.has(id)) autoRetry.set(id, st);
+                                    if (st.n < 3 && now - st.at >= 30000 * (2 ** st.n) && !refreshJobs.has(id) && !fetching.has(id)) {
+                                        st.n++; st.at = now;
+                                        retriedIds.add(id);
+                                        retryControls.get(author)?.remove();
+                                        retryControls.delete(author);
+                                        delete author.dataset.nsxProfileFailed;
+                                        delete author.dataset.nsxInfoLoaded;
+                                    }
+                                }
+                            } else if (!renderedInfo.get(author)?.isConnected) {
+                                // 标记还在但名片不见了（被重渲染或其他脚本移除）：清标记重新挂。
+                                const meta = author.closest(listRows) || author.closest('.nsk-content-meta-info');
+                                const other = meta?.querySelector('.nsx-user-info-display');
+                                if (!other) { renderedInfo.delete(author); delete author.dataset.nsxInfoLoaded; }
+                            }
+                        }
+                        scheduleAuthor(author);
+                    }
+                    drainProfiles();
+                };
+                nsxEnsureLoop(ensureAuthors);
             }
         };
         define(inlineUserInfo);
@@ -6405,6 +6551,90 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
             }
         };
         define(userRelation);
+
+        /* cid7：用户主页（/space/<uid>）屏蔽按钮。复用帖子页屏蔽按钮的样式（.nsx-relation-btn.nsx-btn-block）
+           和同一份本地黑名单 nsx_advanced_blacklist 及同一套弹窗逻辑；已屏蔽显示「⭕ 取消屏蔽」。
+           用户主页由 Vue 异步挂到 #user-space-mount，且内部是 hash 路由，因此用同一套幂等挂载循环。 */
+        const spaceBlockButton = {
+            id: "spaceBlockButton",
+            order: 391,
+            match: ctx => ctx.loggedIn && /^\/space\/\d+\/?$/.test(location.pathname) && ctx.store.get("relation.show_block_btn", true),
+            init(ctx) {
+                const spaceUid = () => location.pathname.match(/^\/space\/(\d+)\/?$/)?.[1] || null;
+                const readMap = key => { try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch { return {}; } };
+                // 与帖子页屏蔽按钮相同的样式（userRelation 已注入时不会重复）
+                const blockColor = ctx.store.get("relation.block_btn_color", "#d63031");
+                addStyle("nsx-user-relation", `
+                .nsx-relation-btn {
+                    font-size: 10px; padding: 2px 8px; border-radius: 5px; border: 1px solid currentColor;
+                    background: transparent; color: currentColor !important; cursor: pointer; margin-left: 4px; opacity: 0.9;
+                    transition: all 0.2s; user-select: none; display: inline-block; line-height: 1.6;
+                    font-weight: 600; text-shadow: none; box-shadow: none;
+                }
+                .nsx-relation-btn:hover { opacity: 1; transform: translateY(-1px); }
+                .nsx-relation-btn:active { transform: translateY(0); }
+                .nsx-btn-block { color: ${blockColor}; border-color: ${blockColor}; background: ${blockColor}12; }
+                `);
+                const findBlocked = (map, uid, name) => {
+                    if (name && map[name]) return name;
+                    for (const [key, info] of Object.entries(map)) {
+                        if (info && typeof info === 'object' && info.userId != null && String(info.userId) === String(uid)) return key;
+                    }
+                    return null;
+                };
+                const ensure = () => {
+                    const uid = spaceUid();
+                    const mount = document.getElementById('user-space-mount');
+                    if (!uid || !mount) return;
+                    const head = mount.querySelector('.head-container');
+                    const h1 = head?.querySelector('.username');
+                    const own = ctx.uid ?? ctx.user?.member_id;
+                    const existing = mount.querySelector('.nsx-space-block-wrap');
+                    if (!h1 || (own != null && String(own) === String(uid))) { existing?.remove(); return; }
+                    const name = [...h1.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+                    if (!name) return;
+                    const blacklist = readMap('nsx_advanced_blacklist');
+                    const blockedKey = findBlocked(blacklist, uid, name);
+                    const state = `${uid}|${name}|${blockedKey ? 1 : 0}`;
+                    if (existing && existing.dataset.nsxState === state && existing.isConnected && existing.__nsxBound) return;
+                    existing?.remove();
+                    const wrap = document.createElement('span');
+                    wrap.className = 'nsx-relation-btn-wrap nsx-space-block-wrap';
+                    wrap.dataset.nsxState = state;
+                    wrap.style.cssText = 'display:inline-flex;gap:4px;vertical-align:middle;margin-left:10px;float:right;';
+                    const btn = document.createElement('span');
+                    btn.className = 'nsx-relation-btn nsx-btn-block';
+                    const isBlocked = !!blockedKey;
+                    btn.textContent = document.documentElement.classList.contains('nsx-mobile')
+                        ? (isBlocked ? '⭕' : '🚫')
+                        : (isBlocked ? '⭕ 取消屏蔽' : '🚫 屏蔽');
+                    btn.title = isBlocked ? `取消屏蔽 ${name}` : `屏蔽 ${name}`;
+                    if (isBlocked) {
+                        // 以黑名单里实际的键移除（可能是按用户 ID 匹配到的旧用户名）
+                        btn.onclick = () => {
+                            const map = readMap('nsx_advanced_blacklist');
+                            delete map[blockedKey];
+                            localStorage.setItem('nsx_advanced_blacklist', JSON.stringify(map));
+                            ctx.ui?.toast?.(`已解除屏蔽 ${name}`);
+                            setTimeout(() => nsxReloadPage(), 800);
+                        };
+                    } else {
+                        nsxBindRelationAction(ctx, btn, {
+                            isTrue: false, key: 'nsx_advanced_blacklist', map: blacklist,
+                            msgOn: `屏蔽 ${name}`, msgOff: `已解除屏蔽 ${name}`, targetUserId: uid, username: name
+                        });
+                    }
+                    wrap.appendChild(btn);
+                    wrap.__nsxBound = typeof btn.onclick === 'function';
+                    // 与站内「私信」按钮同一行：放在它前面；没有私信按钮时放在用户名行末尾。
+                    const pm = [...h1.querySelectorAll('a.btn')].find(a => a.textContent.trim() === '私信');
+                    if (pm) pm.before(wrap); else h1.appendChild(wrap);
+                };
+                nsxEnsureLoop(ensure);
+            }
+        };
+        define(spaceBlockButton);
+
         // 🚫 过滤设置 (放在最后)
         define(blockPosts);
         define(blockViewLevel);

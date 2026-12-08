@@ -5,7 +5,7 @@
 | 脚本 | 版本 | 安装 |
 | --- | --- | --- |
 | NodeSeek 热榜插件 | 1.3 | [nodeseek-hotlist.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-hotlist.user.js) |
-| NodeSeek Pro Max（cid 改版） | 1.1.5-cid7 | [nodeseek-pro-max.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-pro-max.user.js) |
+| NodeSeek Pro Max（cid 改版） | 1.1.5-cid8 | [nodeseek-pro-max.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-pro-max.user.js) |
 | NodeSeek 一级及以下标记与屏蔽 | 1.0.4-cid2 | [nodeseek-level1.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-level1.user.js) |
 
 安装前请先停用或删除同名的旧版（Greasy Fork / GitHub 上游版本），以免功能重复执行。
@@ -20,7 +20,7 @@
 
 当前页面帖子列表里带锁形等级标记的帖子直接复用列表信息，不额外请求。检查只针对需要显示的前 15 条左右（展开全部后再查其余），最多 3 路并发，结果按账号缓存（可见 20 分钟、隐藏 60 分钟）。遇到网络错误、Cloudflare 质询、429/5xx 等无法判断的情况一律不隐藏。鼠标悬停在底部「x分前更新」上可以看到当前等级和各类隐藏数量。
 
-## NodeSeek Pro Max（1.1.5-cid7）
+## NodeSeek Pro Max（1.1.5-cid8）
 
 基于上游 [NodeSeek Pro Max](https://greasyfork.org/scripts/605053) **1.1.5 的本人修改版（1.1.5-cid1）**，**未合并上游后续版本**。相对 1.1.5-cid1 只有以下改动：
 
@@ -32,8 +32,12 @@
 - **1.1.5-cid7：修复屏蔽按钮和等级名片经常加载不出来、要刷新才出现的问题；用户主页新增屏蔽按钮。**
   - 原因：帖子页的「好友 / 屏蔽」按钮原本是在等级名片的资料请求（`/api/account/getInfo/<uid>`）返回之后才插入的。资料接口慢、失败或被限速（403/429/503 会进入冷却，默认 60 秒）时，按钮要等请求结束才出现；请求一直排队时按钮就一直不出现。另外，按钮和名片一旦挂上就打了标记，如果之后被页面重渲染或其它脚本移除，原有的观察器只看新增节点，不会补回来，只能刷新。
   - 修复：屏蔽 / 好友按钮改为不依赖资料接口，扫描到作者就立即挂上（幂等，已存在就跳过）。新增统一的幂等挂载循环：节流的 MutationObserver + 路由变化监听（pushState / replaceState / popstate / hashchange / pageshow）+ 启动或切页后 20 秒内每秒一次的短时轮询 + 之后每 8 秒一次的低频兜底（页面隐藏时跳过）。每次巡检都会检查每个作者是否有按钮、是否有等级名片（或正在加载、或失败待重试）；被移除的会补回来，残留标记会清掉重新挂。资料请求失败的作者按 30 秒 / 60 秒 / 120 秒自动重试，最多 3 轮。资料接口本身的请求队列、缓存和限速冷却逻辑不变。
-  - 新增：用户主页（`/space/<uid>`）用户名那一行、「私信」按钮前面，加一个屏蔽按钮。样式与帖子页的屏蔽按钮一致（同一套 `.nsx-relation-btn.nsx-btn-block`），共用同一份本地黑名单 `nsx_advanced_blacklist` 和同一个屏蔽弹窗（备注 / 模式）。已屏蔽时显示「⭕ 取消屏蔽」，点击即从黑名单移除。自己的主页不显示。用户主页是 Vue 异步挂载的，所以也走同一套幂等挂载循环。跟随「显示屏蔽用户按钮」开关；与帖子页一样只在登录后启用。
-- 加了本仓库的 `@downloadURL` / `@updateURL` / 主页地址，当前版本号 1.1.5-cid7。
+  - 新增：用户主页（`/space/<uid>`）用户名那一行、「私信」按钮旁边（视觉上在私信左侧），加一个屏蔽按钮。样式与帖子页的屏蔽按钮一致（同一套 `.nsx-relation-btn.nsx-btn-block`），共用同一份本地黑名单 `nsx_advanced_blacklist` 和同一个屏蔽弹窗（备注 / 模式）。已屏蔽时显示「⭕ 取消屏蔽」，点击即从黑名单移除。自己的主页不显示。用户主页是 Vue 异步挂载的，所以也走同一套幂等挂载循环。跟随「显示屏蔽用户按钮」开关；与帖子页一样只在登录后启用。
+- **1.1.5-cid8：修复用户主页屏蔽按钮不显示。**
+  - 原因：cid7 的用户主页屏蔽按钮先找 `#user-space-mount`，找不到就直接返回。用户主页的 Vue 2 应用用 `$mount` 挂在这个元素上，Vue 2 会用组件根节点 `div.nsk-container` 把它替换掉，所以渲染完成后 `#user-space-mount` 已经不存在，按钮永远不会插入。cid7 测试用的是 Wayback 存档外壳，头部是手工放进 `#user-space-mount` 里的，没有真正运行 Vue，所以当时测不出来。
+  - 修复：不再依赖 `#user-space-mount`，改为在整个页面里以站内「私信」按钮（`a.btn`，链接 `/notification#/message?mode=talk&to=<uid>`，位于 `.head-container` 的 `h1.username` 内）为锚点，把屏蔽按钮紧挨着插在它后面（两者都是 `float:right`，视觉上屏蔽在私信左侧）。兜底顺序：按链接里的 `to=<uid>` 匹配私信按钮 → 用户空间头部里文字为「私信」的链接 → `.head-container`（带头像或在 `.nsk-container` 内）里的 `h1.username` → `.nsk-container h1.username`。开启脚本的 debug 开关时，如果用户空间头部已经渲染出来但找不到锚点，会在控制台 `console.warn` 提示一次。
+  - 挂载条件复核：登录判定用 `__config__.user`（未登录时站内本身也不显示「私信」，功能不启用）；自己的主页按 `__config__.user.member_id` 与路径 uid 比较，不显示按钮；`#/general` 这类 hash 不在 `location.pathname` 里，不影响 `/space/<uid>` 的匹配；「显示屏蔽用户按钮」默认开启。
+- 加了本仓库的 `@downloadURL` / `@updateURL` / 主页地址，当前版本号 1.1.5-cid8。
 
 1.1.5-cid1 原有的改动（「打开预览」按钮固定白底黑字，浅色 / 深色模式一致）保持不变。
 

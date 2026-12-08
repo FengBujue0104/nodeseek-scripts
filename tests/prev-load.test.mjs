@@ -5,7 +5,7 @@ const full = fs.readFileSync(new URL('../nodeseek-pro-max.user.js', import.meta.
 const a = full.indexOf('/* NSX-PREV-BEGIN */'), b = full.indexOf('/* NSX-PREV-END */');
 assert.ok(a > 0 && b > a, 'prev block found');
 const block = full.slice(a, b);
-assert.match(full, /\/\/ @version\s+1\.1\.5-cid7\n/);
+assert.match(full, /\/\/ @version\s+1\.1\.5-cid8\n/);
 assert.match(full, /loading_prev: \{ enabled: false \}/);
 assert.ok(full.includes('setupAutoPrev(ctx, profile, { blockByLevel });'));
 

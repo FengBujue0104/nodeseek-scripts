@@ -3,7 +3,7 @@
 // @author       用蚊香买榄菊
 // @description  用于增强 NodeSeek/DeepFlood 论坛体验的用户脚本：提供自动签到、下拉加载、快速评论、内容过滤、等级标记、浏览历史、Callout 渲染、图片预览、快捷键等功能，并带可视化设置面板可自由开关配置。
 // @namespace    http://www.nodeseek.com/
-// @version      1.1.5-cid7
+// @version      1.1.5-cid8
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=nodeseek.com
 // @match        *://www.nodeseek.com/*
 // @match        *://www.deepflood.com/*
@@ -6554,7 +6554,8 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
 
         /* cid7：用户主页（/space/<uid>）屏蔽按钮。复用帖子页屏蔽按钮的样式（.nsx-relation-btn.nsx-btn-block）
            和同一份本地黑名单 nsx_advanced_blacklist 及同一套弹窗逻辑；已屏蔽显示「⭕ 取消屏蔽」。
-           用户主页由 Vue 异步挂到 #user-space-mount，且内部是 hash 路由，因此用同一套幂等挂载循环。 */
+           用户主页由 Vue 异步渲染，且内部是 hash 路由，因此用同一套幂等挂载循环。
+           cid8：Vue 渲染后 #user-space-mount 已被组件根节点 div.nsk-container 替换，改为以「私信」按钮为锚点。 */
         const spaceBlockButton = {
             id: "spaceBlockButton",
             order: 391,
@@ -6582,22 +6583,61 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                     }
                     return null;
                 };
+                /* cid8：以站内「私信」按钮为锚点定位用户头部。
+                   Vue 2 的 $mount 会用组件根节点 div.nsk-container 替换掉 #user-space-mount，渲染后这个 id 已不存在，
+                   cid7 依赖它所以直接返回、永远不插按钮。这里改为在整个 document 里找锚点，并准备多个兜底。 */
+                const talkSelector = 'a[href*="mode=talk&to="]';
+                const isPmText = el => el.textContent.replace(/\s+/g, '') === '私信';
+                const findPm = uid => {
+                    const links = [...document.querySelectorAll(`h1.username ${talkSelector}, .head-container ${talkSelector}, ${talkSelector}, h1.username a.btn`)];
+                    const byUid = links.find(a => (a.getAttribute('href') || '').match(/[?&]to=(\d+)/)?.[1] === String(uid));
+                    if (byUid) return byUid;
+                    return links.find(a => isPmText(a) && a.closest('.head-container, h1.username, .nsk-container')) || null;
+                };
+                const findHeadH1 = pm => {
+                    if (pm) {
+                        const h = pm.closest('h1.username') || pm.closest('.head-container')?.querySelector('h1, .username');
+                        if (h) return h;
+                    }
+                    // 兜底：用户空间头部的用户名行（头像所在的 .head-container 内），避免误选站内导航里的同名元素
+                    const heads = [...document.querySelectorAll('.head-container')].filter(h => h.querySelector('img.avatar') || h.closest('.nsk-container'));
+                    for (const h of heads) {
+                        const u = h.querySelector('h1.username, .username, h1');
+                        if (u) return u;
+                    }
+                    return document.querySelector('.nsk-container h1.username');
+                };
+                let warnedNoAnchor = '';
                 const ensure = () => {
                     const uid = spaceUid();
-                    const mount = document.getElementById('user-space-mount');
-                    if (!uid || !mount) return;
-                    const head = mount.querySelector('.head-container');
-                    const h1 = head?.querySelector('.username');
+                    if (!uid) return;
+                    const pm = findPm(uid);
+                    const h1 = findHeadH1(pm);
                     const own = ctx.uid ?? ctx.user?.member_id;
-                    const existing = mount.querySelector('.nsx-space-block-wrap');
-                    if (!h1 || (own != null && String(own) === String(uid))) { existing?.remove(); return; }
-                    const name = [...h1.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();
+                    const existingAll = [...document.querySelectorAll('.nsx-space-block-wrap')];
+                    const existing = existingAll[0] || null;
+                    existingAll.slice(1).forEach(el => el.remove());
+                    // 自己的主页：站内不显示「私信」，这里也不显示屏蔽按钮
+                    if (own != null && String(own) === String(uid)) { existingAll.forEach(el => el.remove()); return; }
+                    if (!h1) {
+                        // 头部还没渲染（加载中）不算异常；已渲染出用户空间但找不到锚点才提示
+                        const rendered = !!document.querySelector('.nsk-container .head-container, .head-container');
+                        if (rendered && warnedNoAnchor !== uid) {
+                            warnedNoAnchor = uid;
+                            env.warn(`spaceBlockButton: 未找到用户主页的「私信」按钮或用户名行，屏蔽按钮暂未挂载（uid=${uid}）`);
+                        }
+                        return;
+                    }
+                    const name = [...h1.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim()
+                        || [...h1.children].filter(c => !c.matches('a, button, .nsx-space-block-wrap, .role-tag')).map(c => c.textContent).join('').trim();
                     if (!name) return;
                     const blacklist = readMap('nsx_advanced_blacklist');
                     const blockedKey = findBlocked(blacklist, uid, name);
                     const state = `${uid}|${name}|${blockedKey ? 1 : 0}`;
-                    if (existing && existing.dataset.nsxState === state && existing.isConnected && existing.__nsxBound) return;
-                    existing?.remove();
+                    // 已在「私信」旁边（或无私信按钮时在用户名行内）则不重复插入
+                    const placed = existing && (pm ? existing.previousElementSibling === pm : h1.contains(existing));
+                    if (existing && placed && existing.dataset.nsxState === state && existing.isConnected && existing.__nsxBound) return;
+                    existingAll.forEach(el => el.remove());
                     const wrap = document.createElement('span');
                     wrap.className = 'nsx-relation-btn-wrap nsx-space-block-wrap';
                     wrap.dataset.nsxState = state;
@@ -6626,9 +6666,8 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
                     }
                     wrap.appendChild(btn);
                     wrap.__nsxBound = typeof btn.onclick === 'function';
-                    // 与站内「私信」按钮同一行：放在它前面；没有私信按钮时放在用户名行末尾。
-                    const pm = [...h1.querySelectorAll('a.btn')].find(a => a.textContent.trim() === '私信');
-                    if (pm) pm.before(wrap); else h1.appendChild(wrap);
+                    // 与站内「私信」按钮同一行：紧挨在它后面。两者都是 float:right，后出现的浮动元素排在左边，所以视觉上是「🚫 屏蔽 | 私信」。没有私信按钮时放在用户名行末尾。
+                    if (pm) pm.after(wrap); else h1.appendChild(wrap);
                 };
                 nsxEnsureLoop(ensure);
             }

@@ -4,19 +4,20 @@
 
 | 脚本 | 版本 | 安装 |
 | --- | --- | --- |
-| NodeSeek 热榜插件 | 1.3 | [nodeseek-hotlist.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-hotlist.user.js) |
+| NodeSeek 热榜插件 | 1.4 | [nodeseek-hotlist.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-hotlist.user.js) |
 | NodeSeek Pro Max（cid 改版） | 1.1.5-cid8 | [nodeseek-pro-max.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-pro-max.user.js) |
-| NodeSeek 一级及以下标记与屏蔽 | 1.0.4-cid2 | [nodeseek-level1.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-level1.user.js) |
+| NodeSeek 一级及以下标记与屏蔽 | 1.0.4-cid3 | [nodeseek-level1.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-level1.user.js) |
 
 安装前请先停用或删除同名的旧版（Greasy Fork / GitHub 上游版本），以免功能重复执行。
 
-## NodeSeek 热榜插件（1.3）
+## NodeSeek 热榜插件（1.4）
 
 侧边栏显示实时 / 日榜 / 周榜（数据来自 `api.bimg.eu.org`）。过滤后自动重新排名、向后补位，默认仍显示 10 条。会隐藏：
 
 - 站内黑名单（`/api/block-list/list`）里的作者发的帖子（1.2 起）；
 - **已私有、已删除或当前账号看不到的帖子**（1.3）：同源读取帖子页（带当前登录态），HTTP 404 或站点错误页即视为不可见；
 - **阅读等级高于当前用户等级的帖子**（1.3）：帖子页 `postData.rank` 就是阅读等级（编辑器里 0=公开、1–6=Lv、255=私有），未登录按 Lv.0 处理。
+- **Lv.0 / Lv.1 作者的帖子**（1.4，与一级及以下标记与屏蔽 1.0.4-cid3 联动）：勾选「屏蔽一级及以下帖子」后实时、日榜、周榜同步过滤并自动补位，取消勾选立即恢复，评论开关独立。通过屏蔽脚本共用官方账号等级、30 分钟缓存和限流队列；作者等级与帖子的阅读等级严格区分。未知等级保留显示。只安装一个脚本时仍按原有逻辑工作。
 
 当前页面帖子列表里带锁形等级标记的帖子直接复用列表信息，不额外请求。检查只针对需要显示的前 15 条左右（展开全部后再查其余），最多 3 路并发，结果按账号缓存（可见 20 分钟、隐藏 60 分钟）。遇到网络错误、Cloudflare 质询、429/5xx 等无法判断的情况一律不隐藏。鼠标悬停在底部「x分前更新」上可以看到当前等级和各类隐藏数量。
 
@@ -43,9 +44,9 @@
 
 > 如果之前装过本仓库短暂发布的 1.4.42-cid1（误合并了上游 1.4.42），Tampermonkey 不会从高版本“更新”回 1.1.x-cid 版本，请打开上面的安装链接手动重新安装覆盖（或先删除旧脚本再安装）。
 
-## NodeSeek 一级及以下标记与屏蔽（1.0.4-cid2）
+## NodeSeek 一级及以下标记与屏蔽（1.0.4-cid3）
 
-基于上游 [V3ynix/nodeseek-level1](https://github.com/V3ynix/nodeseek-level1) 1.0.4：开关面板默认折叠并移到左下角；1.0.4-cid2 只改了更新地址。
+基于上游 [V3ynix/nodeseek-level1](https://github.com/V3ynix/nodeseek-level1) 1.0.4：开关面板默认折叠并移到左下角；1.0.4-cid2 只改了更新地址。1.0.4-cid3 增加热榜联动，保持原帖子/评论设置和等级缓存；无需新增开关。双方都更新后页面刷新一次。
 
 ## 开发
 

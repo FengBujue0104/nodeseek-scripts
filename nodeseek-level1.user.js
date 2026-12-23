@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NodeSeek 一级及以下标记与屏蔽
 // @namespace    nodeseek-level1
-// @version      1.0.4-cid2
-// @description  标记 Lv.0、Lv.1 作者；帖子、评论独立屏蔽开关，默认仅标记。
+// @version      1.0.4-cid3
+// @description  标记 Lv.0、Lv.1 作者；帖子、评论独立屏蔽开关，默认仅标记；支持热榜联动。
 // @author       V3ynix
 // @license      MIT
 // @homepageURL  https://github.com/V3ynix/nodeseek-level1
@@ -22,6 +22,7 @@
  * 「评论」只作用于回复。关闭开关立即恢复，站内拉黑列表不会被修改。
  * 等级仅按官方 getInfo 接口 detail.rank 判断，Lv.0 和 Lv.1 纳入范围，未知等级不屏蔽。
  * 同一个 UID 在本页共用查询；临时错误最多重试两次，成功结果缓存 30 分钟。
+ * 1.0.4-cid3：热榜共享帖子开关、账号等级缓存与有界查询队列；未知等级保持显示。
  * 1.0.4-cid2：更新地址改为 https://scripts.fengbujue.com/nodeseek/（仓库 FengBujue0104/nodeseek-scripts），功能不变。
  * 1.0.4-cid1：屏蔽开关面板默认折叠，并移到页面左下角。
  * 1.0.4：全页面查询失败退避恢复，服务异常时降至单路并暂停队列，持续失败仍保留内容。
@@ -109,7 +110,7 @@
     <div class="nsl1-body">
       <label><input type="checkbox" data-setting="posts">屏蔽一级及以下帖子</label>
       <label><input type="checkbox" data-setting="comments">屏蔽一级及以下评论</label>
-      <p>默认仅标记；两个开关互不影响。</p>
+      <p>默认仅标记；帖子开关也适用于已更新的热榜，评论开关独立。</p>
       <p id="nsl1-status" role="status" aria-live="polite"></p>
     </div>`;
   document.body.append(panel);
@@ -188,9 +189,26 @@
     if (pending.has(uid)) return pending.get(uid);
     const promise = new Promise(resolve => queue.push({ uid, resolve, attempt: 0 }));
     pending.set(uid, promise);
+    promise.then(() => { if (pending.get(uid) === promise) pending.delete(uid); });
     pump();
     return promise;
   }
+
+  // 用 DOM 字符串事件跨 userscript 沙箱通信。热榜只在帖子开关开启时查询，
+  // 与普通帖子/评论共用同一 UID 缓存、队列及退避，不读取帖子的阅读等级。
+  document.addEventListener('nsl1:rank-request:v1', event => {
+    let request;
+    try { request = JSON.parse(event.detail); } catch { return; }
+    const { uid, requestId } = request || {};
+    if (typeof uid !== 'string' || !/^\d+$/.test(uid) ||
+        typeof requestId !== 'string' || requestId.length > 128) return;
+    const reply = rank => document.dispatchEvent(new CustomEvent('nsl1:rank-response:v1', {
+      detail: JSON.stringify({ uid, requestId, rank, time: ranks.get(uid)?.time ?? null })
+    }));
+    if (!settings.posts) { reply(null); return; }
+    getRank(uid).then(reply);
+  });
+  document.documentElement.setAttribute('data-nsl1-rank-bridge', '1');
 
   function pump() {
     if (pumpTimer !== undefined || !queue.length) return;
@@ -277,7 +295,7 @@
     const text = isLow ? (record.kind === 'posts' ? `${level} 发帖` : level) : '等级未知';
     if (badge.textContent !== text) badge.textContent = text;
     badge.dataset.state = isLow ? 'low-level' : 'unknown';
-    badge.title = isLow ? `官方账号等级 ${level}；可用右下角开关屏蔽` : '等级接口查询失败，未作屏蔽判断';
+    badge.title = isLow ? `官方账号等级 ${level}；可用左下角开关屏蔽` : '等级接口查询失败，未作屏蔽判断';
     if (badge.parentElement !== target) target.append(badge);
   }
 

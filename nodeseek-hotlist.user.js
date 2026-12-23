@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         NodeSeek 热榜插件
 // @namespace    http://nodeseek.com/
-// @version      1.3
-// @description  Nodeseek 侧边栏热榜；隐藏已屏蔽用户、已私有/不可见，以及阅读等级高于当前用户等级的帖子
+// @version      1.4
+// @description  Nodeseek 侧边栏热榜；隐藏已屏蔽用户、已私有/不可见，阅读等级高于当前用户等级的帖子；联动一级及以下屏蔽脚本
 // @author       https://www.nodeseek.com/space/10539
 // @match        https://www.nodeseek.com/*
 // @grant        GM_addStyle
@@ -16,6 +16,7 @@
 
 /*
  * 原作者：https://www.nodeseek.com/space/10539（Greasy Fork 560065，MIT）。
+ * 1.4：联动一级及以下标记与屏蔽脚本的帖子开关；共享官方作者等级查询（不同于帖子阅读等级）。
  * 1.3：除站内黑名单外，再隐藏「已私有 / 已删除 / 当前账号不可见」以及阅读等级 > 当前用户等级的帖子（未登录按 0 级）。
  *      判断方式：同源读取帖子页（带当前登录态），404 或站点错误页视为不可见；页面内 postData.rank 即阅读等级。
  *      当前页面帖子列表里的锁形等级标记会直接复用，不额外请求。结果按账号缓存，失败或被风控时不隐藏。
@@ -259,7 +260,8 @@
         expanded: false,
         posts: null,
         gen: 0,
-        failed: new Set()
+        failed: new Set(),
+        rankFailed: new Set()
     };
 
     const BLOCK_LIST_API = '/api/block-list/list';
@@ -476,54 +478,163 @@
         return job;
     }
 
-    const hiddenStats = { blocked: 0, unavailable: 0, level: 0 };
+    // ===== 1.4：一级及以下作者过滤（由独立屏蔽脚本控制）=====
+    const AUTHOR_RANK_TTL = 30 * 60 * 1000;
+    const authorRanks = new Map();
+    const rankInflight = new Map();
+    let rankRequestId = 0;
+    let lowRankEpoch = 0;
+    const root = document.documentElement;
+    function lowRankEnabled() {
+        return root.getAttribute('data-nsl1-rank-bridge') === '1' &&
+            root.getAttribute('data-nsl1-posts') === 'true';
+    }
+    function authorUid(post) {
+        const uid = String(post?.author_id ?? '');
+        return /^\d+$/.test(uid) ? uid : null;
+    }
+    function knownAuthorRank(uid) {
+        const entry = authorRanks.get(uid);
+        if (!entry || Date.now() - entry.time >= AUTHOR_RANK_TTL || entry.time > Date.now()) return null;
+        return entry.rank;
+    }
+    function isLowAuthor(post) {
+        if (!lowRankEnabled()) return false;
+        const rank = knownAuthorRank(authorUid(post));
+        return rank !== null && rank <= 1;
+    }
+    function checkAuthorRank(uid) {
+        const cached = knownAuthorRank(uid);
+        if (cached !== null) return Promise.resolve(cached);
+        if (!uid || !lowRankEnabled()) return Promise.resolve(null);
+        if (rankInflight.has(uid)) return rankInflight.get(uid);
+        const requestId = 'hot-' + Date.now() + '-' + (++rankRequestId);
+        const promise = new Promise(resolve => {
+            const finish = (rank, time) => {
+                clearTimeout(timer);
+                document.removeEventListener('nsl1:rank-response:v1', onResponse);
+                if (Number.isInteger(rank) && rank >= 0 && Number.isFinite(time) &&
+                    time <= Date.now() && Date.now() - time < AUTHOR_RANK_TTL) {
+                    authorRanks.set(uid, { rank, time });
+                    resolve(rank);
+                } else resolve(null);
+            };
+            const onResponse = event => {
+                let result;
+                try { result = JSON.parse(event.detail); } catch { return; }
+                if (result?.requestId === requestId && result.uid === uid) finish(result.rank, result.time);
+            };
+            const timer = setTimeout(() => finish(null, null), 45000);
+            document.addEventListener('nsl1:rank-response:v1', onResponse);
+            document.dispatchEvent(new CustomEvent('nsl1:rank-request:v1', {
+                detail: JSON.stringify({ uid, requestId })
+            }));
+        });
+        rankInflight.set(uid, promise);
+        promise.then(() => { if (rankInflight.get(uid) === promise) rankInflight.delete(uid); });
+        return promise;
+    }
+
+    const hiddenStats = { blocked: 0, unavailable: 0, level: 0, lowAuthor: 0 };
 
     function visiblePosts(posts) {
         hiddenStats.unavailable = 0;
         hiddenStats.level = 0;
+        hiddenStats.lowAuthor = 0;
         const cache = loadAccessCache();
         return (posts || []).filter(item => {
             const v = judge(cache.get(String(item.post && item.post.id)));
             if (v === 'unavailable') { hiddenStats.unavailable++; return false; }
             if (v === 'level') { hiddenStats.level++; return false; }
+            if (isLowAuthor(item.post)) { hiddenStats.lowAuthor++; return false; }
             return true;
         });
     }
 
-    // 只检查需要展示的前若干条（未展开时 defaultCount + 余量，展开后全部），被隐藏的会自动向后补位。
+    // 只检查需要展示的前若干条（未展开时 defaultCount + 余量，展开后全部）。
+    // 作者等级与阅读等级分别检查；被过滤后向后补位，不给热榜另加等级请求队列。
     async function runAccessChecks(gen) {
         const cache = loadAccessCache();
-        while (gen === state.gen) {
+        while (gen === state.gen && !state.isLoading) {
             const target = state.expanded ? Infinity : CONFIG.defaultCount + ACCESS.prefetchExtra;
             const todo = [];
             let shown = 0;
             for (const item of state.posts || []) {
                 if (shown >= target) break;
                 const id = String(item.post && item.post.id);
+                const uid = authorUid(item.post);
                 const v = judge(cache.get(id));
-                if (v === 'unavailable' || v === 'level') continue;
+                if (v === 'unavailable' || v === 'level' || isLowAuthor(item.post)) continue;
                 shown++;
-                if (!cache.has(id) && !state.failed.has(id)) todo.push(id);
+                const access = !cache.has(id) && !state.failed.has(id);
+                const rank = lowRankEnabled() && uid && knownAuthorRank(uid) === null && !state.rankFailed.has(uid);
+                if (access || rank) todo.push({ id, uid, access, rank });
             }
             if (!todo.length) return;
             let idx = 0;
             const worker = async () => {
                 while (idx < todo.length && gen === state.gen) {
-                    const id = todo[idx++];
-                    const res = await checkPost(id);
-                    if (!res) state.failed.add(id);
-                    else if (res.s === 'hide' && gen === state.gen) scheduleRerender();
+                    const { id, uid, access, rank } = todo[idx++];
+                    // 同一 UID 可能发多帖；已知低等级时停止后续不必要的检查。
+                    if (lowRankEnabled() && knownAuthorRank(uid) !== null && knownAuthorRank(uid) <= 1) continue;
+                    const tasks = [];
+                    if (access && !cache.has(id) && !state.failed.has(id)) tasks.push(checkPost(id).then(res => {
+                        if (gen !== state.gen) return;
+                        if (!res) state.failed.add(id);
+                        else if (judge(res) === 'unavailable' || judge(res) === 'level') scheduleRerender();
+                    }));
+                    if (rank && lowRankEnabled() && !state.rankFailed.has(uid)) {
+                        const epoch = lowRankEpoch;
+                        tasks.push(checkAuthorRank(uid).then(value => {
+                            if (gen !== state.gen) return;
+                            if (value === null && epoch === lowRankEpoch && lowRankEnabled()) state.rankFailed.add(uid);
+                            else if (value !== null && value <= 1 && lowRankEnabled()) scheduleRerender();
+                        }));
+                    }
+                    await Promise.all(tasks);
                 }
             };
             await Promise.all(Array.from({ length: Math.min(ACCESS.concurrency, todo.length) }, worker));
         }
     }
 
+    // 开关/展开/切换可能碰上已有异步检查；同一榜单只启动一轮检查，变化时再刷一遍。
+    let checksJob = null;
+    function requestChecks(gen = state.gen) {
+        if (!state.posts || state.isLoading || gen !== state.gen) return;
+        if (checksJob?.gen === gen) { checksJob.again = true; return; }
+        const job = { gen, again: false };
+        checksJob = job;
+        (async () => {
+            do {
+                job.again = false;
+                await runAccessChecks(gen);
+            } while (job.again && gen === state.gen);
+        })().catch(() => {}).finally(() => { if (checksJob === job) checksJob = null; });
+    }
+
     let rerenderTimer = 0;
     function scheduleRerender() {
         clearTimeout(rerenderTimer);
-        rerenderTimer = setTimeout(() => renderList(visiblePosts(state.posts)), 120);
+        const gen = state.gen;
+        rerenderTimer = setTimeout(() => {
+            if (gen === state.gen && state.posts && !state.isLoading) renderList(visiblePosts(state.posts));
+        }, 120);
     }
+
+    let previousLowRankEnabled = lowRankEnabled();
+    const lowRankObserver = new MutationObserver(() => {
+        const enabled = lowRankEnabled();
+        if (enabled === previousLowRankEnabled) return;
+        previousLowRankEnabled = enabled;
+        lowRankEpoch++;
+        if (enabled) state.rankFailed.clear();
+        if (state.posts && !state.isLoading) {
+            renderList(visiblePosts(state.posts));
+            requestChecks();
+        }
+    });
+    lowRankObserver.observe(root, { attributes: true, attributeFilter: ['data-nsl1-posts', 'data-nsl1-rank-bridge'] });
 
     function updateHiddenTitle() {
         if (!UI.updateTime) return;
@@ -531,6 +642,7 @@
         if (hiddenStats.blocked) parts.push(`黑名单 ${hiddenStats.blocked}`);
         if (hiddenStats.unavailable) parts.push(`已私有/不可见 ${hiddenStats.unavailable}`);
         if (hiddenStats.level) parts.push(`等级限制 ${hiddenStats.level}`);
+        if (hiddenStats.lowAuthor) parts.push(`一级及以下作者 ${hiddenStats.lowAuthor}`);
         const lv = viewer && viewer.rank !== null ? `当前等级 Lv.${viewer.rank}${viewer.loggedIn ? '' : '（未登录）'}` : '当前等级未知';
         UI.updateTime.title = `${lv}\n已隐藏：${parts.length ? parts.join('，') : '无'}`;
     }
@@ -594,6 +706,7 @@
 
     function renderList(posts) {
         if (!UI.listUl) return;
+        updateHiddenTitle();
 
         if (!posts || posts.length === 0) {
             const isError = posts === null;
@@ -608,7 +721,6 @@
             return;
         }
 
-        updateHiddenTitle();
         const cache = loadAccessCache();
         const html = posts.map((item, index) => {
             const post = item.post;
@@ -660,6 +772,7 @@
         state.expanded = false;
         const gen = ++state.gen;
         state.failed = new Set();
+        state.rankFailed = new Set();
 
         if (UI.slider) UI.slider.className = `hot-tab-slider slider-pos-${index}`;
         UI.tabs.forEach((el, idx) => el.classList.toggle('active', idx === index));
@@ -683,7 +796,7 @@
             state.posts = unblocked;
             renderList(visiblePosts(state.posts));
             updateFooterStatus('idle', data.updated_at);
-            runAccessChecks(gen).catch(() => {});
+            requestChecks(gen);
         } else {
             state.posts = null;
             renderList(null); 
@@ -752,7 +865,7 @@
                 hiddenItems.forEach(el => el.classList.remove('hot-item-hidden'));
                 UI.toggleText.textContent = '收起榜单 ▲';
                 state.expanded = true;
-                runAccessChecks(state.gen).catch(() => {});
+                requestChecks();
             } else {
                 state.expanded = false;
                 const allItems = UI.listUl.querySelectorAll('li');

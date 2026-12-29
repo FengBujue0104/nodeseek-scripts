@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NodeSeek 一级及以下标记与屏蔽
 // @namespace    nodeseek-level1
-// @version      1.0.4-cid3
+// @version      1.0.4-cid4
 // @description  标记 Lv.0、Lv.1 作者；帖子、评论独立屏蔽开关，默认仅标记；支持热榜联动。
 // @author       V3ynix
 // @license      MIT
@@ -18,10 +18,11 @@
 
 /*
  * 使用：安装到 Tampermonkey 后刷新 NodeSeek。左下角「Lv.0 / Lv.1 助手」控制屏蔽，默认折叠。
- * 「帖子」覆盖列表主题和打开后的主楼，不影响其他人的评论。
+ * 「帖子」仅屏蔽列表主题及热榜；详情页主帖始终显示，保留等级标记。
  * 「评论」只作用于回复。关闭开关立即恢复，站内拉黑列表不会被修改。
  * 等级仅按官方 getInfo 接口 detail.rank 判断，Lv.0 和 Lv.1 纳入范围，未知等级不屏蔽。
  * 同一个 UID 在本页共用查询；临时错误最多重试两次，成功结果缓存 30 分钟。
+ * 1.0.4-cid4：详情页主帖与列表主题分开分类；主帖仅标记，不参与屏蔽计数。
  * 1.0.4-cid3：热榜共享帖子开关、账号等级缓存与有界查询队列；未知等级保持显示。
  * 1.0.4-cid2：更新地址改为 https://scripts.fengbujue.com/nodeseek/（仓库 FengBujue0104/nodeseek-scripts），功能不变。
  * 1.0.4-cid1：屏蔽开关面板默认折叠，并移到页面左下角。
@@ -80,8 +81,8 @@
       font:600 11px/1.7 system-ui,sans-serif; vertical-align:middle; white-space:nowrap;
       color:#9a4900; background:#fff0d1; border:1px solid #efc77f; }
     .nsl1-badge[data-state="unknown"] { color:#666; background:#f1f1f1; border-color:#ccc; }
-    html[data-nsl1-posts="true"] [data-nsl1-kind="posts"]:is([data-nsl1-rank="0"],[data-nsl1-rank="1"]),
-    html[data-nsl1-comments="true"] [data-nsl1-kind="comments"]:is([data-nsl1-rank="0"],[data-nsl1-rank="1"]) {
+    html[data-nsl1-posts="true"] .post-list-item[data-nsl1-kind="posts"]:is([data-nsl1-rank="0"],[data-nsl1-rank="1"]),
+    html[data-nsl1-comments="true"] .comments > .content-item[data-nsl1-kind="comments"]:is([data-nsl1-rank="0"],[data-nsl1-rank="1"]) {
       display:none !important;
     }
     #nsl1-panel { position:fixed; left:16px; bottom:18px; z-index:10000; box-sizing:border-box;
@@ -110,7 +111,7 @@
     <div class="nsl1-body">
       <label><input type="checkbox" data-setting="posts">屏蔽一级及以下帖子</label>
       <label><input type="checkbox" data-setting="comments">屏蔽一级及以下评论</label>
-      <p>默认仅标记；帖子开关也适用于已更新的热榜，评论开关独立。</p>
+      <p>默认仅标记；帖子开关仅作用于列表及热榜，详情页主帖始终显示，评论开关独立。</p>
       <p id="nsl1-status" role="status" aria-live="polite"></p>
     </div>`;
   document.body.append(panel);
@@ -150,16 +151,22 @@
   function updateStatus() {
     let posts = 0;
     let comments = 0;
+    let main = 0;
     let unknown = 0;
     let waiting = 0;
     for (const [element, record] of records) {
       if (!element.isConnected) continue;
-      if (isLowRank(record.rank)) record.kind === 'posts' ? posts++ : comments++;
+      if (isLowRank(record.rank)) {
+        if (record.kind === 'posts') posts++;
+        else if (record.kind === 'comments') comments++;
+        else main++;
+      }
       else if (record.rank === null) unknown++;
       else if (record.rank === undefined) waiting++;
     }
     const hidden = (settings.posts ? posts : 0) + (settings.comments ? comments : 0);
-    const text = `本页一级及以下：帖子 ${posts} · 评论 ${comments}；已屏蔽 ${hidden} 条。` +
+    const text = `本页一级及以下：列表帖子 ${posts} · 评论 ${comments}；已屏蔽 ${hidden} 条。` +
+      (main ? ` 主帖 ${main} 条仅标记。` : '') +
       (waiting ? ` 查询中 ${waiting} 条。` : '') +
       (unknown ? ` 等级未知 ${unknown} 条，未屏蔽；刷新可重查。` : '') +
       (storageWarning ? ` ${storageWarning}` : '');
@@ -292,10 +299,10 @@
     }
     const isLow = isLowRank(record.rank);
     const level = `Lv.${record.rank}`;
-    const text = isLow ? (record.kind === 'posts' ? `${level} 发帖` : level) : '等级未知';
+    const text = isLow ? (record.kind !== 'comments' ? `${level} 发帖` : level) : '等级未知';
     if (badge.textContent !== text) badge.textContent = text;
     badge.dataset.state = isLow ? 'low-level' : 'unknown';
-    badge.title = isLow ? `官方账号等级 ${level}；可用左下角开关屏蔽` : '等级接口查询失败，未作屏蔽判断';
+    badge.title = isLow ? (record.kind === 'main' ? `官方账号等级 ${level}；详情页主帖始终显示` : `官方账号等级 ${level}；可用左下角开关屏蔽`) : '等级接口查询失败，未作屏蔽判断';
     if (badge.parentElement !== target) target.append(badge);
   }
 
@@ -310,7 +317,7 @@
       clearRecord(element);
       return;
     }
-    const kind = listItem || element.parentElement.matches('.nsk-post') ? 'posts' : 'comments';
+    const kind = listItem ? 'posts' : element.parentElement.matches('.nsk-post') ? 'main' : 'comments';
     const previous = records.get(element);
     if (previous?.uid === uid && previous.kind === kind) {
       const needsBadge = isLowRank(previous.rank) || previous.rank === null;

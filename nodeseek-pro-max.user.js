@@ -3,7 +3,7 @@
 // @author       用蚊香买榄菊
 // @description  用于增强 NodeSeek/DeepFlood 论坛体验的用户脚本：提供自动签到、下拉加载、快速评论、内容过滤、等级标记、浏览历史、Callout 渲染、图片预览、快捷键等功能，并带可视化设置面板可自由开关配置。
 // @namespace    http://www.nodeseek.com/
-// @version      1.1.5-cid8
+// @version      1.1.5-cid9
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=nodeseek.com
 // @match        *://www.nodeseek.com/*
 // @match        *://www.deepflood.com/*
@@ -325,6 +325,12 @@
        并按插入前后「视口内第一项」的位置差补偿 scrollTop，视图不会跳动。
        ========================================================================== */
     /* NSX-PREV-BEGIN */
+    // 向上自动翻页仅响应正文区域，避免滚动热榜时意外加载上一页。
+    function nsxIsFixedSidebarEvent(event) {
+        return !!(event.target?.closest?.("#nsk-body > #nsk-right-panel-container") &&
+            window.innerWidth > 800 && document.getElementById("nsx-fixed-sidebar"));
+    }
+
     function nsxPageKey(href) {
         const u = new URL(href, location.href);
         return u.pathname + u.search;
@@ -531,9 +537,9 @@
         };
         let ticking = false;
         addEventListener("scroll", () => { if (ticking) return; ticking = true; setTimeout(() => { ticking = false; onScroll(); }, 120); }, { passive: true });
-        addEventListener("wheel", e => { if (e.deltaY < 0) { upIntent = true; check(); } }, { passive: true });
+        addEventListener("wheel", e => { if (e.deltaY < 0 && !nsxIsFixedSidebarEvent(e)) { upIntent = true; check(); } }, { passive: true });
         addEventListener("keydown", e => {
-            if (["PageUp", "Home", "ArrowUp"].includes(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || "") && !e.target?.isContentEditable) { upIntent = true; setTimeout(check, 50); }
+            if (!nsxIsFixedSidebarEvent(e) && ["PageUp", "Home", "ArrowUp"].includes(e.key) && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || "") && !e.target?.isContentEditable) { upIntent = true; setTimeout(check, 50); }
         }, { passive: true });
         render();
         return { loadPrev, render, check, get state() { return { prevHref, busy, failed, loaded: [...loaded], everPrepended }; }, setIntent: v => { upIntent = v; } };
@@ -3626,6 +3632,45 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
     }, Symbol.toStringTag, { value: 'Module' }));
 
     /* ==========================================================================
+       [ 🧭 辅助工具 ] - 固定右侧栏（cid9）
+       使用站点原生右栏容器，不移动任何面板、无滚动监听或观察器。
+       ========================================================================== */
+    const FIXED_SIDEBAR_STYLE = "nsx-fixed-sidebar";
+    const fixedSidebar = {
+        id: "fixedSidebar",
+        order: 195,
+        cfg: { fixed_sidebar: { enabled: true } },
+        meta: { fixed_sidebar: { label: "固定右侧栏（独立滚动）", group: "🧭 辅助工具" } },
+        match: ctx => ctx.store.get("fixed_sidebar.enabled", true),
+        init() {
+            addStyle(FIXED_SIDEBAR_STYLE, `
+                @media screen and (min-width: 801px) {
+                    /* 原站 frame 的 overflow:hidden 会截断 sticky 的滚动参照。
+                       clip 保留裁剪效果，同时不创建滚动容器。 */
+                    #nsk-frame:has(> #nsk-body > #nsk-right-panel-container) {
+                        overflow: clip !important;
+                    }
+                    #nsk-body > #nsk-right-panel-container {
+                        position: sticky !important;
+                        top: 80px;
+                        align-self: flex-start;
+                        box-sizing: border-box;
+                        max-height: calc(100vh - 90px);
+                        max-height: calc(100dvh - 90px);
+                        min-height: 0;
+                        overflow-x: hidden;
+                        overflow-y: auto;
+                        overscroll-behavior-y: contain;
+                        scrollbar-width: thin;
+                        scrollbar-gutter: stable;
+                        padding: 4px;
+                    }
+                }
+            `);
+        }
+    };
+
+    /* ==========================================================================
        [ 🧭 辅助工具 ] - 侧边卡片通知增强
        ========================================================================== */
 
@@ -4079,6 +4124,7 @@ return new Response(JSON.stringify(Object.assign({},data,{redirect:target,redire
 
         // 加载模块
         const mods = /* #__PURE__ */ Object.assign({ "./features/autoJump.js": __vite_glob_0_0, "./features/autoLoading.js": __vite_glob_0_1, "./features/callout.js": __vite_glob_0_5, "./features/codeHighlight.js": __vite_glob_0_6, "./features/commentShortcut.js": __vite_glob_0_7, "./features/replyStay.js": __vite_glob_0_cid_replyStay, "./features/notifyBlock.js": __vite_glob_0_cid_notifyBlock, "./features/darkMode.js": __vite_glob_0_8, "./features/history.js": __vite_glob_0_9, "./features/imageSlide.js": __vite_glob_0_10, "./features/instantPage.js": __vite_glob_0_11, "./features/levelTag.js": __vite_glob_0_12, "./features/menus.js": __vite_glob_0_13, "./features/quickComment.js": __vite_glob_0_14, "./features/aiComment.js": __vite_glob_0_15, "./features/signIn.js": __vite_glob_0_16, "./features/signinTips.js": __vite_glob_0_17, "./features/smoothScroll.js": __vite_glob_0_18, "./features/userCardExt.js": __vite_glob_0_19, "./features/visitedColor.js": __vite_glob_0_20, "./features/timeChinese.js": __vite_glob_0_21, "./features/emailNavLink.js": __vite_glob_0_22 });
+        define(fixedSidebar);
         Object.values(mods).forEach(m => {
             const mod = m?.default;
             if (!mod) return;

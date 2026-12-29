@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | NodeSeek 热榜插件 | 1.4 | [nodeseek-hotlist.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-hotlist.user.js) |
 | NodeSeek Pro Max（cid 改版） | 1.1.5-cid9 | [nodeseek-pro-max.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-pro-max.user.js) |
-| NodeSeek 一级及以下标记与屏蔽 | 1.0.4-cid3 | [nodeseek-level1.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-level1.user.js) |
+| NodeSeek 一级及以下标记与屏蔽 | 1.0.4-cid4 | [nodeseek-level1.user.js](https://scripts.fengbujue.com/nodeseek/nodeseek-level1.user.js) |
 
 安装前请先停用或删除同名的旧版（Greasy Fork / GitHub 上游版本），以免功能重复执行。
 
@@ -46,9 +46,9 @@
 
 > 如果之前装过本仓库短暂发布的 1.4.42-cid1（误合并了上游 1.4.42），Tampermonkey 不会从高版本“更新”回 1.1.x-cid 版本，请打开上面的安装链接手动重新安装覆盖（或先删除旧脚本再安装）。
 
-## NodeSeek 一级及以下标记与屏蔽（1.0.4-cid3）
+## NodeSeek 一级及以下标记与屏蔽（1.0.4-cid4）
 
-基于上游 [V3ynix/nodeseek-level1](https://github.com/V3ynix/nodeseek-level1) 1.0.4：开关面板默认折叠并移到左下角；1.0.4-cid2 只改了更新地址。1.0.4-cid3 增加热榜联动，保持原帖子/评论设置和等级缓存；无需新增开关。双方都更新后页面刷新一次。
+基于上游 [V3ynix/nodeseek-level1](https://github.com/V3ynix/nodeseek-level1) 1.0.4：开关面板默认折叠并移到左下角；1.0.4-cid2 只改了更新地址。1.0.4-cid3 增加热榜联动，保持原帖子/评论设置和等级缓存；无需新增开关。双方都更新后页面刷新一次。1.0.4-cid4 将详情页主帖独立归类，始终显示正文并保留等级标记；帖子列表、热榜及评论的屏蔽规则保持原样。
 
 ## 开发
 

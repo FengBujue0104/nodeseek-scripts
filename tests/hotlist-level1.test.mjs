@@ -115,4 +115,50 @@ const filtered = ['P5','P6','P10','P11','P12','P13','P14','P15','P16','P17'];
     console.log('late response / rapid switch OK');
   } finally {r.close();}
 }
+
+// 主帖始终显示；同一低等级作者的列表主题和评论各自独立屏蔽。
+// 详情页上一页自动加载后插入的主帖，也必须保留。
+{
+  const row = (id, uid) => `<div class="content-item" id="${id}"><div class="nsk-content-meta-info"><div class="author-info"><a class="author-name" href="/space/${uid}">a${uid}</a></div></div><div class="content">正文</div></div>`;
+  const dom = new JSDOM(`<div class="nsk-post">${row('main',101)}</div><div class="comments">${row('comment',101)}${row('high',102)}</div>` + html,
+    { url:'https://www.nodeseek.com/post-1-1', runScripts:'outside-only' });
+  const w = dom.window, doc = w.document;
+  w.Response = globalThis.Response;
+  w.localStorage.setItem(settings, JSON.stringify({posts:true,comments:true}));
+  w.fetch = async url => {
+    const uid = Number(String(url).split('/').pop());
+    return new w.Response(JSON.stringify({success:true,detail:{member_id:uid,rank:uid===101?1:3}}));
+  };
+  const wait = async pred => {for(let i=0;i<100;i++){if(pred())return;await delay(20);}throw Error('main post test timed out');};
+  const display = el => w.getComputedStyle(el).display;
+  const get = id => doc.getElementById(id);
+  try {
+    w.eval(low);
+    await wait(()=>get('main').dataset.nsl1Rank==='1' && get('comment').dataset.nsl1Rank==='1' && get('high').dataset.nsl1Rank==='3');
+    assert.equal(get('main').dataset.nsl1Kind,'main');
+    assert.notEqual(display(get('main')),'none');
+    assert.match(get('main').querySelector('.nsl1-badge').textContent,/Lv\.1 发帖/);
+    assert.equal(display(get('comment')),'none');
+    assert.notEqual(display(get('high')),'none');
+    assert.equal(display(doc.querySelector('.post-list-item')),'none');
+    await wait(()=>doc.querySelector('#nsl1-status').textContent.includes('已屏蔽 2 条'));
+    assert.match(doc.querySelector('#nsl1-status').textContent,/主帖 1 条仅标记/);
+    doc.querySelector('#nsl1-panel [data-setting="comments"]').click();
+    assert.notEqual(display(get('comment')),'none');
+    assert.equal(display(doc.querySelector('.post-list-item')),'none');
+    doc.querySelector('#nsl1-panel [data-setting="posts"]').click();
+    assert.notEqual(display(doc.querySelector('.post-list-item')),'none');
+    assert.notEqual(display(get('main')),'none');
+    doc.querySelector('#nsl1-panel [data-setting="posts"]').click();
+    doc.querySelector('#nsl1-panel [data-setting="comments"]').click();
+    get('main').remove();
+    doc.querySelector('.nsk-post').insertAdjacentHTML('beforeend',row('loaded-main',101));
+    await wait(()=>get('loaded-main').dataset.nsl1Rank==='1');
+    assert.equal(get('loaded-main').dataset.nsl1Kind,'main');
+    assert.notEqual(display(get('loaded-main')),'none');
+    assert.match(get('loaded-main').querySelector('.nsl1-badge').textContent,/Lv\.1 发帖/);
+    console.log('main post stays visible, badge/count/toggles and inserted main post OK');
+  } finally {w.close();}
+}
+
 console.log('ALL HOTLIST + LEVEL1 TESTS PASSED');
